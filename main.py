@@ -176,9 +176,34 @@ class RealLifePlugin(Star):
         return False
 
     def _is_plugin_command(self, event: AstrMessageEvent) -> bool:
+        if not getattr(event, "is_at_or_wake_command", True):
+            return False
         text = (event.get_message_str() or "").strip()
         text = re.sub(r"^[^\w\u4e00-\u9fff]+", "", text)
-        return any(text == name or text.startswith(f"{name} ") for name in COMMAND_NAMES)
+        if any(text == name or text.startswith(f"{name} ") for name in COMMAND_NAMES):
+            return True
+        return self._matches_registered_command(event)
+
+    def _matches_registered_command(self, event: AstrMessageEvent) -> bool:
+        """识别其他插件注册的指令，避免暂离/睡眠时被当成闲聊吞掉。"""
+        try:
+            from astrbot.core.star.filter.command import CommandFilter
+            from astrbot.core.star.star_handler import EventType, star_handlers_registry
+
+            config = self.context.get_config()
+            handlers = star_handlers_registry.get_handlers_by_event_type(EventType.AdapterMessageEvent)
+        except Exception:  # noqa: BLE001
+            return False
+        for handler in handlers or []:
+            for event_filter in getattr(handler, "event_filters", []) or []:
+                if not isinstance(event_filter, CommandFilter):
+                    continue
+                try:
+                    if event_filter.filter(event, config):
+                        return True
+                except Exception:  # noqa: BLE001
+                    continue
+        return False
 
     def _chat_kind(self, event: AstrMessageEvent) -> str:
         return "private" if event.is_private_chat() else "group"
@@ -374,14 +399,14 @@ class RealLifePlugin(Star):
 
     @filter.command("改状态", alias={"改数值", "设状态"})
     async def cmd_update(self, event: AstrMessageEvent):
-        """手动修改各项数值：/改状态 饥饿=80 精力=35 膀胱=60 周期=1 不适=85 心情=45 洗澡=已洗 嘴馋=火锅,蛋糕"""
+        """手动修改各项数值：/改状态 饥饿=80 精力=35 膀胱=60 周期=1 不适=85 亲密=50 洗澡=已洗 嘴馋=火锅,蛋糕"""
         event._real_life_allow = True  # type: ignore[attr-defined]
         raw = self._rest(event, "改状态")
         if not raw:
             yield event.plain_result(
                 "【手动修改数值用法】支持空格分隔多个 键=值：\n"
                 "- /改状态 饥饿=80 精力=30 膀胱=70 已吃=3\n"
-                "- /改状态 周期=1 不适=85 心情=40\n"
+                "- /改状态 周期=1 不适=85 亲密=50\n"
                 "- /改状态 禁食=1 禁厕=1  或  /改状态 解禁=1\n"
                 "- /改状态 不适=自动 清空buff=1\n"
                 "- /改状态 洗澡=已洗 嘴馋=番茄肥牛面,草莓蛋糕 亲密=50"
@@ -389,6 +414,9 @@ class RealLifePlugin(Star):
             return
         patch = self._parse_update_tokens(raw)
         result = self.engine.update_values(patch)
+        if result.get("anchorToSave") and str(self._cfg("cycleAnchor", "") or "").strip():
+            # 配置里填了固定经期锚点时，_active_anchor_ymd 会优先用它，这里必须同步写回，否则改周期不生效
+            self._save_cycle_anchor(result["anchorToSave"])
         yield event.plain_result(f"🎛️ {result['message']}")
 
     @filter.command("身体测试", alias={"真人测试"})
@@ -472,8 +500,6 @@ class RealLifePlugin(Star):
                 patch["dayOfCycle"] = value
             elif key in ("不适", "不适度", "痛感", "discomfort"):
                 patch["discomfort"] = "auto" if value in ("自动", "auto") else value
-            elif key in ("心情", "mood"):
-                patch["mood"] = value
             elif key in ("亲密", "好感", "affection"):
                 patch["affection"] = value
             elif key in ("洗澡", "shower"):

@@ -277,6 +277,14 @@ class RealLifeEngine:
             for key, value in self._initial_nudges().items():
                 self.state["nudges"].setdefault(key, value)
 
+        # 修复异常存档：mode 与 away/sleep 不一致会让发送出口永久静默
+        if self.state.get("mode") not in ("awake", "away", "asleep"):
+            self.state["mode"] = "awake"
+        if self.state.get("mode") == "away" and not self.state.get("away"):
+            self.state["mode"] = "awake"
+        if self.state.get("mode") == "asleep" and not self.state.get("sleep"):
+            self.state["mode"] = "awake"
+
     @staticmethod
     def _initial_nudges() -> dict:
         return {
@@ -1780,17 +1788,29 @@ class RealLifeEngine:
         c = self.cfg()
         wt = wall_time(now, c["timeZone"])
 
+        # 切场景前清掉残留的等待/中断与队列，避免旧状态在 2 分钟后突然生效
+        self.state["pendingAway"] = None
+        self.state["pendingSleep"] = None
+        self.state["interruptedAway"] = None
+        self.state["interruptedSleep"] = None
+        self.state["awayQueue"] = []
+        self.state["missedWhileAsleep"] = []
+
         def set_day(target_day: int) -> str:
             anchor = shift_ymd(wt.ymd, -(target_day - 1))
             self.state["cycleAnchorYmd"] = anchor
             self.state["manualDiscomfort"] = None
             return anchor
 
-        if preset == "period-day1":
-            anchor = set_day(1)
+        def wake_up() -> None:
+            """切场景时先把她从暂离/睡眠里拉回清醒，否则新状态看不出效果。"""
             self.state["mode"] = "awake"
             self.state["away"] = None
             self.state["sleep"] = None
+
+        if preset == "period-day1":
+            anchor = set_day(1)
+            wake_up()
             self.state["careBuffs"] = []
             self.state["coldPenalty"] = None
             self.state["energy"] = min(self.state.get("energy", 0), 48)
@@ -1799,9 +1819,7 @@ class RealLifeEngine:
             return {"ok": True, "anchorToSave": anchor, "message": "已切到【经期第 1 天】：小腹坠痛腰酸明显，可以去私聊看她反应或投喂/哄她了"}
         if preset == "period-day2":
             anchor = set_day(2)
-            self.state["mode"] = "awake"
-            self.state["away"] = None
-            self.state["sleep"] = None
+            wake_up()
             self.state["careBuffs"] = []
             self.state["coldPenalty"] = None
             self.add_log("测试预设", "切换至「经期第 2 天（腰酸怕冷黏人）」", now)
@@ -1810,12 +1828,14 @@ class RealLifeEngine:
         if preset == "pms":
             cycle_len = _js_round(clamp(_num(c.get("cycleLength")) or 28, 21, 38))
             anchor = set_day(cycle_len - 1)
+            wake_up()
             self.state["cravings"] = ["热可可", "草莓小蛋糕"]
             self.add_log("测试预设", "切换至「经前 PMS（敏感嘴馋）」", now)
             self.save()
             return {"ok": True, "anchorToSave": anchor, "message": "已切到【经前 PMS】：情绪敏感 + 嘴馋甜食热饮"}
         if preset == "ovulation":
             anchor = set_day(14)
+            wake_up()
             self.state["careBuffs"] = []
             self.state["coldPenalty"] = None
             self.state["energy"] = 90
@@ -1824,6 +1844,7 @@ class RealLifeEngine:
             return {"ok": True, "anchorToSave": anchor, "message": "已切到【排卵期（第 14 天）】：元气满满、表达欲高"}
         if preset == "follicular":
             anchor = set_day(8)
+            wake_up()
             self.state["careBuffs"] = []
             self.state["coldPenalty"] = None
             self.add_log("测试预设", "切换至「卵泡平稳期（日常状态）」", now)
@@ -1851,9 +1872,7 @@ class RealLifeEngine:
             self.enter_sleep(kind="night", forced_stage="rem", now=now, reason="手动测试做梦")
             return {"ok": True, "message": "已进入【REM 做梦阶段】并生成了一段私密梦境（约 30% 概率叫醒）"}
         if preset == "starving":
-            self.state["mode"] = "awake"
-            self.state["away"] = None
-            self.state["sleep"] = None
+            wake_up()
             self.state["hunger"] = 86
             self.state["cravings"] = ["番茄肥牛面", "热红糖奶茶"]
             self.add_log("测试预设", "切换至「饿扁了（饥饿 86）」", now)
@@ -1879,7 +1898,9 @@ class RealLifeEngine:
         self.state["missedWhileAsleep"] = []
         self.state["locks"] = {"eat": None, "bathroom": None, "shower": None, "sleep": None}
         self.state["confessions"] = []
-        self._ensure_today_meals(wt.ymd)["usedCount"] = 0
+        meals = self._ensure_today_meals(wt.ymd)
+        meals.clear()
+        meals.update({"ymd": wt.ymd, "usedCount": 0})
         self.add_log("重置", "恢复日常饱满舒适状态", now)
         self.save()
         return {"ok": True, "message": "已恢复日常饱满清醒状态（清空暂离、睡眠与疼痛惩罚）"}
